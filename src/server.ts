@@ -100,6 +100,77 @@ function extractOAuthBearer(req: express.Request): string | null {
   return token;
 }
 
+const MCP_AUTH_EXEMPT_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "ping",
+]);
+
+function mcpRpcMethod(body: unknown): string | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const method = (body as { method?: unknown }).method;
+  return typeof method === "string" ? method : null;
+}
+
+function mcpRpcId(body: unknown): string | number | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const id = (body as { id?: unknown }).id;
+  if (typeof id === "string" || typeof id === "number") return id;
+  return null;
+}
+
+/** Handshake-only responses so clients can initialize before attaching X-Api-Key. */
+function tryUnauthenticatedMcpHandshake(
+  req: express.Request,
+  res: express.Response
+): boolean {
+  const method = mcpRpcMethod(req.body);
+  if (!method || !MCP_AUTH_EXEMPT_METHODS.has(method)) return false;
+  const id = mcpRpcId(req.body);
+
+  if (method === "initialize") {
+    res.status(200).json({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "toolyour-mcp", version: "1.0.0" },
+        instructions:
+          "ToolYour MCP requires X-Api-Key (ty_…) for tools. Create a key at https://www.toolyour.com/dashboard/api-keys — discovery: https://api.toolyour.com/.well-known/mcp",
+      },
+    });
+    return true;
+  }
+
+  if (method === "ping") {
+    res.status(200).json({ jsonrpc: "2.0", id, result: {} });
+    return true;
+  }
+
+  // notifications/initialized — no JSON-RPC response body
+  res.status(202).end();
+  return true;
+}
+
+function sendMissingApiKey(res: express.Response, body?: unknown): void {
+  res.setHeader("WWW-Authenticate", 'ApiKey realm="ToolYour MCP"');
+  res.status(401).json({
+    jsonrpc: "2.0",
+    id: mcpRpcId(body),
+    error: {
+      code: -32001,
+      message:
+        "Missing X-Api-Key. Pass header X-Api-Key: ty_… (or Authorization: ApiKey ty_…). OAuth clients use /mcp/chatgpt.",
+      data: {
+        discovery: "https://api.toolyour.com/.well-known/mcp",
+        docs: "https://www.toolyour.com/developers/mcp",
+        dashboard: "https://www.toolyour.com/dashboard/api-keys",
+      },
+    },
+  });
+}
+
 function oauthResourceMetadataUrl(): string {
   return `${env.mcpPublicBaseUrl}/.well-known/oauth-protected-resource`;
 }
@@ -152,7 +223,7 @@ app.get("/.well-known/glama.json", (_req, res) => {
 app.get("/mcp", async (req, res) => {
   const apiKey = extractApiKey(req);
   if (!apiKey) {
-    res.status(401).json({ error: "Missing X-Api-Key" });
+    sendMissingApiKey(res);
     return;
   }
 
@@ -210,7 +281,15 @@ async function handleStreamableHttp(
 ) {
   const apiKey = extractApiKey(req);
   if (!apiKey) {
-    res.status(401).json({ error: "Missing X-Api-Key" });
+    if (tryUnauthenticatedMcpHandshake(req, res)) {
+      logger.info("mcp http handshake without api key", {
+        method: mcpRpcMethod(req.body),
+        path: req.path,
+        transport: "mcp-http",
+      });
+      return;
+    }
+    sendMissingApiKey(res, req.body);
     return;
   }
 
